@@ -18,6 +18,12 @@ import (
 const (
 	cs2Image = "joedwards32/cs2:latest"
 
+	// entrypoint is csfleet's server entry script, baked into base/ by
+	// provisioning (provision.bakeEntry). It replaces the image's entry.sh,
+	// which would run a SteamCMD game update into the server's overlay on
+	// every start.
+	entrypoint = "/home/steam/cs2-dedicated/csfleet-entry.sh"
+
 	// Every container has its own bridge IP, so the internal ports are constant.
 	// External reachability is handled by the proxy, not by these.
 	cs2GamePort = 27015
@@ -80,6 +86,11 @@ func Start(ctx context.Context, cli *client.Client, root string, def Definition,
 		}
 	}
 
+	if err := ov.chownUpper(); err != nil {
+		ov.unmount()
+		return nil, fmt.Errorf("overlay ownership: %w", err)
+	}
+
 	id, err := createContainer(ctx, cli, def, ov.merged)
 	if err != nil {
 		ov.unmount()
@@ -129,8 +140,9 @@ func createContainer(ctx context.Context, cli *client.Client, def Definition, me
 	cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
 
 	resp, err := cli.ContainerCreate(ctx, &container.Config{
-		Image: cs2Image,
-		Env:   env,
+		Image:      cs2Image,
+		Env:        env,
+		Entrypoint: []string{"bash", entrypoint},
 	}, &container.HostConfig{
 		NetworkMode: container.NetworkMode(def.Network),
 		// docker's default seccomp profile blocks an i386 syscall that the 32 bit steamcmd needs...

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 
 	"github.com/docker/docker/api/types/container"
@@ -17,9 +19,13 @@ import (
 )
 
 const (
-	steamAppID   = "730"
-	cs2Image     = "joedwards32/cs2:latest"
-	steamInfoURL = "https://api.steamcmd.net/v1/info/" + steamAppID
+	steamAppID = "730"
+	cs2Image   = "joedwards32/cs2:latest"
+	// upToDateURL is Valve's own server-version check — the same one a running
+	// CS2 server polls to decide it's outdated. We gate SteamCMD on it rather
+	// than on a third-party PICS mirror (api.steamcmd.net), which has lagged
+	// Steam by days and made provisioning skip real updates.
+	upToDateURL = "https://api.steampowered.com/ISteamApps/UpToDateCheck/v1/?appid=" + steamAppID + "&version="
 	// steamUID is the uid/gid the joedwards32/cs2 image runs as (the
 	// unprivileged "steam" user). The SteamCMD and server-instance containers
 	// both run as this user, so base/ must be writable by it.
@@ -31,42 +37,55 @@ const (
 
 // ensureBaseOwnership makes base/ writable by the in-container steam user.
 //
-// If the orchestrator runs as root (common on servers), base/ is root-owned and
-// the steam-user (uid 1000) SteamCMD container gets EACCES on every write.
+// The orchestrator runs as root (it mounts overlays and drives nftables), so
+// everything it writes into base/ — the MetaMod/CSS tree, core.json, the baked
+// scripts — starts root-owned. The steam-user (uid 1000) containers then get
+// EACCES: SteamCMD on update, and CSS plugins creating their configs/ and
+// logs/ entries (copy-up keeps the root owner, so the overlay doesn't help).
 //
-// chown needs root, which is exactly the case that's broken; when the
-// orchestrator already runs as a non-root user we assume ownership is fine and
-// leave it alone. The top-level check skips the recursive walk once base/ is
-// already steam-owned (the steady state after a successful provision).
+// Run calls it before SteamCMD and again after its own writes. Only entries
+// not already steam-owned are changed, so the steady state is a read-only
+// walk. A non-root orchestrator can't chown and already owns what it wrote.
 func ensureBaseOwnership(base string) error {
 	if os.Geteuid() != steamUID && os.Geteuid() != 0 {
 		return nil
 	}
-	if fi, err := os.Stat(base); err != nil {
-		return err
-	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid == steamUID && st.Gid == steamUID {
-		return nil
-	}
-	logf("chowning %s to steam (uid %d) so the SteamCMD container can write", base, steamUID)
-	return filepath.WalkDir(base, func(path string, _ fs.DirEntry, err error) error {
+	changed := 0
+	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == steamUID && st.Gid == steamUID {
+			return nil
+		}
+		changed++
 		return os.Lchown(path, steamUID, steamUID)
 	})
+	if changed > 0 {
+		logf("chowned %d entries under %s to steam (uid %d)", changed, base, steamUID)
+	}
+	return err
 }
 
 func ensureGame(ctx context.Context, cli *client.Client, p paths, rec receipt) (gameReceipt, error) {
 	installed, present := currentBuildID(p)
+	version, haveVersion := installedPatchVersion(p)
 
-	latest, err := latestBuildID()
-
-	switch {
-	case err != nil:
-		logf("could not resolve latest game buildid (%v) — running SteamCMD", err)
-	case present && rec.Game.BuildID == latest && installed == latest:
-		logf("game up to date (buildid %s)", latest)
-		return rec.Game, nil
+	if present && haveVersion {
+		upToDate, required, err := steamUpToDate(version)
+		switch {
+		case err != nil:
+			logf("could not check game version with Steam (%v) — running SteamCMD", err)
+		case upToDate:
+			logf("game up to date (version %s, buildid %s)", version, installed)
+			return gameReceipt{BuildID: installed}, nil
+		default:
+			logf("game outdated: installed version %s, Steam requires %s", version, required)
+		}
 	}
 
 	logf("updating CS2 (appid %s) at %s via SteamCMD", steamAppID, p.base)
@@ -89,26 +108,42 @@ func ensureGame(ctx context.Context, cli *client.Client, p paths, rec receipt) (
 	return rec.Game, fmt.Errorf("game still reports incomplete after %d update attempts", maxSteamAttempts)
 }
 
-func latestBuildID() (string, error) {
-	var info struct {
-		Data map[string]struct {
-			Depots struct {
-				Branches struct {
-					Public struct {
-						BuildID string `json:"buildid"`
-					} `json:"public"`
-				} `json:"branches"`
-			} `json:"depots"`
-		} `json:"data"`
+// steamUpToDate asks Steam whether a server at the given PatchVersion may still
+// serve clients. required is the version Steam asks for when it may not.
+func steamUpToDate(version string) (upToDate bool, required string, err error) {
+	var check struct {
+		Response struct {
+			Success  bool   `json:"success"`
+			UpToDate bool   `json:"up_to_date"`
+			Message  string `json:"message"`
+		} `json:"response"`
 	}
-	if err := install.FetchJSON(steamInfoURL, &info); err != nil {
-		return "", err
+	if err := install.FetchJSONLive(upToDateURL+url.QueryEscape(version), &check); err != nil {
+		return false, "", err
 	}
-	app, ok := info.Data[steamAppID]
-	if !ok || app.Depots.Branches.Public.BuildID == "" {
-		return "", fmt.Errorf("no public buildid in %s", steamInfoURL)
+	if !check.Response.Success {
+		return false, "", fmt.Errorf("UpToDateCheck rejected version %q: %s", version, check.Response.Message)
 	}
-	return app.Depots.Branches.Public.BuildID, nil
+	return check.Response.UpToDate, strings.TrimPrefix(check.Response.Message, "Server version required: "), nil
+}
+
+var (
+	patchVersionField = regexp.MustCompile(`(?m)^PatchVersion=(\S+)`)
+	errNoPatchVersion = errors.New("no PatchVersion in game/csgo/steam.inf")
+)
+
+// installedPatchVersion reads the game's PatchVersion (e.g. 1.42.0.1) from
+// steam.inf, the version string UpToDateCheck compares against.
+func installedPatchVersion(p paths) (string, bool) {
+	inf, err := os.ReadFile(p.steamInf)
+	if err != nil {
+		return "", false
+	}
+	m := patchVersionField.FindSubmatch(inf)
+	if m == nil {
+		return "", false
+	}
+	return string(m[1]), true
 }
 
 // seccomp:unconfined: Docker's default seccomp profile blocks an i386 syscall

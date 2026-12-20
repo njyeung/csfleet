@@ -1,7 +1,9 @@
 package server
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -52,6 +54,40 @@ func (ov overlayDirs) mount(lowerdir string) error {
 		return fmt.Errorf("mount overlay at %s: %w", ov.merged, err)
 	}
 	return nil
+}
+
+// chownUpper hands every root-written entry in the upperdir — plugin files and
+// configs the orchestrator applied through the merged view — to the steam
+// user, so the server can create and rewrite files under them (e.g. a CSS
+// plugin generating its default config). Ownership is changed through the
+// merged view, the supported way to modify an overlay while it is mounted;
+// for entries already in the upperdir that copies nothing up from base/.
+func (ov overlayDirs) chownUpper() error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return filepath.WalkDir(ov.upper, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == steamUID && st.Gid == steamUID {
+			return nil
+		}
+		rel, err := filepath.Rel(ov.upper, path)
+		if err != nil {
+			return err
+		}
+		// Whiteouts (deleted base files) have no merged counterpart.
+		err = os.Lchown(filepath.Join(ov.merged, rel), steamUID, steamUID)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
 }
 
 func (ov overlayDirs) unmount() error {

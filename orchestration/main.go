@@ -119,7 +119,37 @@ func repoRoot() string {
 	return wd
 }
 
+// exitRestart is the exit status when the orchestrator wanted to restart but
+// could not re-exec itself (e.g. its binary was removed). Under a supervisor
+// such as systemd's Restart=on-failure, that still ends in a restart.
+const exitRestart = 75
+
 func main() {
+	if run() {
+		reexec()
+	}
+}
+
+// reexec restarts the orchestrator by itself: it replaces this process with a
+// fresh run of the same binary (re-read from disk, so a newly deployed build
+// is picked up), and boot-time provisioning runs again. No supervisor is
+// needed; the PID stays the same, so systemd doesn't see a restart and
+// running ./csfleet by hand works the same. Exiting is the fallback only when
+// the exec itself fails.
+func reexec() {
+	exe, err := os.Executable()
+	if err == nil {
+		log.Printf("[orchestrator] re-executing %s", exe)
+		err = syscall.Exec(exe, os.Args, os.Environ())
+	}
+	log.Printf("[orchestrator] re-exec failed (%v); exiting for the supervisor to restart", err)
+	os.Exit(exitRestart)
+}
+
+// run brings the orchestrator up and blocks until a signal, or until the game
+// goes outdated: then it returns true once everything is torn down, so main
+// can restart into provisioning.
+func run() (restart bool) {
 	root := repoRoot()
 	loadDotenv(filepath.Join(root, ".env"))
 	install.ConfigureCache(root)
@@ -210,8 +240,12 @@ func main() {
 	// runCtx cancels on the first SIGINT/SIGTERM; the long-running services derive
 	// from it, while setup and the teardown defers above keep using the background
 	// ctx so cleanup still runs after a signal.
-	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// cancelRun ends the run for an update restart while signals stay caught,
+	// so a SIGTERM during that teardown can't kill it halfway.
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
 
 	mgrDone := make(chan struct{})
 	go func() {
@@ -226,9 +260,19 @@ func main() {
 		}
 	}()
 
+	outdated := make(chan string, 1)
+	go provision.WatchGame(runCtx, root, func(required string) { outdated <- required })
+
 	log.Println("[orchestrator] ready — waiting for signal")
-	<-runCtx.Done()
-	log.Println("[orchestrator] shutting down")
+	select {
+	case <-runCtx.Done():
+		log.Println("[orchestrator] shutting down")
+	case required := <-outdated:
+		log.Printf("[orchestrator] restarting to update CS2 to %s", required)
+		restart = true
+		cancelRun()
+	}
 	mgr.Stop()
 	<-mgrDone // let workers tear down their containers before the defers remove the network
+	return restart
 }

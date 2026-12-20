@@ -30,3 +30,19 @@ func bakeHook(p paths) error {
 	}
 	return os.Chmod(p.bakedHook, 0o755)
 }
+
+//go:embed entry.sh
+var serverEntrypoint []byte
+
+// bakeEntry installs csfleet's server entrypoint at base/csfleet-entry.sh,
+// which server containers run in place of the image's entry.sh. It is the
+// upstream script minus its per-start SteamCMD app_update: base/ is the only
+// place the game is updated (see ensureGame), and an update run inside a
+// server's overlay would land in its upperdir instead.
+func bakeEntry(p paths) error {
+	logf("baking embedded entrypoint -> %s", p.bakedEntry)
+	if err := install.AtomicWrite(p.bakedEntry, serverEntrypoint); err != nil {
+		return err
+	}
+	return os.Chmod(p.bakedEntry, 0o755)
+}

@@ -49,9 +49,17 @@ func Run(ctx context.Context, root string, cli *client.Client) error {
 	if err := bakeHook(p); err != nil {
 		return fmt.Errorf("hook: %w", err)
 	}
+	if err := bakeEntry(p); err != nil {
+		return fmt.Errorf("entrypoint: %w", err)
+	}
 
 	if err := saveReceipt(p.receipt, rec); err != nil {
 		return fmt.Errorf("receipt: %w", err)
+	}
+	// Everything above was written by this (root) process; hand it to the
+	// steam user the servers run as.
+	if err := ensureBaseOwnership(p.base); err != nil {
+		return fmt.Errorf("base ownership: %w", err)
 	}
 	logf("provisioning complete")
 	return nil

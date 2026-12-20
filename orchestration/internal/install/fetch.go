@@ -36,6 +36,22 @@ func FetchJSON(url string, v any) error {
 	return Default.JSON(url, v)
 }
 
+// FetchJSONLive GETs url directly, bypassing the cache, and decodes the JSON
+// body into v. For freshness probes: the cache serves a stale body when a fetch
+// fails, which for a "is this up to date?" question would be a wrong answer
+// rather than a missing one.
+func FetchJSONLive(url string, v any) error {
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
 // File copies the cached body for url to dest, hardlinking when possible so a
 // multi-gigabyte asset isn't duplicated on the same filesystem.
 func (c *Cache) File(url, dest string) error {
