@@ -12,6 +12,7 @@
 	import EnvList from '$lib/components/EnvList.svelte';
 	import ServerConfigForm from '$lib/components/ServerConfigForm.svelte';
 	import ConnectBox from '$lib/components/ui/ConnectBox.svelte';
+	import LogPanel from '$lib/components/LogPanel.svelte';
 	import { Play, Square, Trash2, type LucideIcon } from '@lucide/svelte';
 
 	type Sets = { plugins: AssignmentSet | null; configs: AssignmentSet | null; env: EnvVar[] | null };
@@ -181,6 +182,10 @@
 				Plugins, configs and env are fixed at creation.
 			</p>
 		</div>
+
+		{#key server.name}
+			<LogPanel name={server.name} phase={server.actual_state} />
+		{/key}
 	{:else if connecting}
 		<p class="text-neutral-400">Loading…</p>
 	{:else}

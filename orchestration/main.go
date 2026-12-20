@@ -19,6 +19,7 @@ import (
 	"csfleet/orchestrator/database"
 	"csfleet/orchestrator/fleet"
 	"csfleet/orchestrator/internal/install"
+	"csfleet/orchestrator/internal/logbuf"
 	"csfleet/orchestrator/provision"
 	"csfleet/orchestrator/proxy"
 )
@@ -124,8 +125,13 @@ func repoRoot() string {
 // such as systemd's Restart=on-failure, that still ends in a restart.
 const exitRestart = 75
 
+// logLines is how much of its own log the orchestrator keeps for the web UI.
+const logLines = 5000
+
 func main() {
-	if run() {
+	// First, so everything from provisioning onward reaches the UI's log view.
+	logs := logbuf.Install(os.Stderr, logLines)
+	if run(logs) {
 		reexec()
 	}
 }
@@ -149,7 +155,7 @@ func reexec() {
 // run brings the orchestrator up and blocks until a signal, or until the game
 // goes outdated: then it returns true once everything is torn down, so main
 // can restart into provisioning.
-func run() (restart bool) {
+func run(logs *logbuf.Buffer) (restart bool) {
 	root := repoRoot()
 	loadDotenv(filepath.Join(root, ".env"))
 	install.ConfigureCache(root)
@@ -235,7 +241,7 @@ func run() (restart bool) {
 		TLSDomains:    cfg.TLSDomains,
 		TLSEmail:      cfg.TLSEmail,
 		HTTPAddr:      cfg.HTTPAddr,
-	}, store, mgr)
+	}, store, mgr, logs)
 
 	// runCtx cancels on the first SIGINT/SIGTERM; the long-running services derive
 	// from it, while setup and the teardown defers above keep using the background

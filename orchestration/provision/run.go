@@ -1,10 +1,10 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
-	"os"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
@@ -13,6 +13,47 @@ import (
 
 func logf(format string, args ...any) {
 	log.Printf("[provision] "+format, args...)
+}
+
+// lineLogger is an io.Writer that sends each line written to it through the
+// standard logger, so a provisioning container's output reaches the same
+// places as the orchestrator's own log (stderr and the web UI) instead of
+// bypassing it on stdout. Writes arrive in arbitrary chunks; a partial line is
+// held until its newline, or until Flush.
+type lineLogger struct {
+	prefix  string
+	partial []byte
+}
+
+func (l *lineLogger) Write(p []byte) (int, error) {
+	data := append(l.partial, p...)
+	for {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			break
+		}
+		l.print(data[:i])
+		data = data[i+1:]
+	}
+	l.partial = append([]byte(nil), data...)
+	return len(p), nil
+}
+
+// Flush logs a final line that never got its newline.
+func (l *lineLogger) Flush() {
+	if len(l.partial) > 0 {
+		l.print(l.partial)
+		l.partial = nil
+	}
+}
+
+func (l *lineLogger) print(line []byte) {
+	// SteamCMD redraws progress with carriage returns; keep the last redraw.
+	line = bytes.TrimRight(line, "\r")
+	if i := bytes.LastIndexByte(line, '\r'); i >= 0 {
+		line = line[i+1:]
+	}
+	log.Print(l.prefix + string(line))
 }
 
 // runEphemeral creates, starts, streams output from, waits on, and removes
@@ -38,7 +79,9 @@ func runEphemeral(ctx context.Context, cli *client.Client, cfg *container.Config
 		Follow:     true,
 	})
 	if err == nil {
-		stdcopy.StdCopy(os.Stdout, os.Stderr, logs)
+		out := &lineLogger{prefix: "[provision/" + name + "] "}
+		stdcopy.StdCopy(out, out, logs)
+		out.Flush()
 		logs.Close()
 	}
 

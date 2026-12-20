@@ -32,3 +32,6 @@ dist/
 docs/
 
 frontend/build
+# Local agent notes (contain server credentials)
+AGENTS.md
+agents.md

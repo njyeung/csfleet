@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { OrchestratorInfo } from '$lib/api/types';
+	import OrchestratorLog from '$lib/components/OrchestratorLog.svelte';
 
 	let { info }: { info: OrchestratorInfo } = $props();
 
@@ -139,5 +140,7 @@
 				</div>
 			</div>
 		</div>
+
+		<OrchestratorLog />
 	</div>
 </div>

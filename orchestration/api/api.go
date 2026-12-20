@@ -17,6 +17,7 @@ import (
 
 	"csfleet/orchestrator/database"
 	"csfleet/orchestrator/fleet"
+	"csfleet/orchestrator/internal/logbuf"
 
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -45,6 +46,7 @@ type Server struct {
 	store *database.Store
 	mgr   *fleet.Manager
 	hub   *sseHub
+	logs  *logbuf.Buffer // the orchestrator's own log, for /api/orchestrator/logs
 	http  *http.Server
 
 	// acme/acmeHTTP are set only when TLS is enabled: acme issues/renews certs and
@@ -54,8 +56,8 @@ type Server struct {
 	acmeHTTP *http.Server
 }
 
-func New(cfg Config, store *database.Store, mgr *fleet.Manager) *Server {
-	s := &Server{cfg: cfg, store: store, mgr: mgr, hub: newSSEHub()}
+func New(cfg Config, store *database.Store, mgr *fleet.Manager, logs *logbuf.Buffer) *Server {
+	s := &Server{cfg: cfg, store: store, mgr: mgr, hub: newSSEHub(), logs: logs}
 
 	mux := http.NewServeMux()
 	s.routes(mux)
@@ -158,6 +160,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 
 	// Machine
 	mux.HandleFunc("GET /api/orchestratorinfo", s.getOrchestratorInfo)
+	mux.HandleFunc("GET /api/orchestrator/logs", s.streamOrchestratorLogs)
 
 	// Servers
 	mux.HandleFunc("GET /api/servers", s.listServers)
@@ -171,6 +174,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/servers/{name}/plugins", s.getServerPlugins)
 	mux.HandleFunc("GET /api/servers/{name}/configs", s.getServerConfigs)
 	mux.HandleFunc("GET /api/servers/{name}/env", s.getServerEnv)
+	// Console output stream (SSE), one connection per viewer.
+	mux.HandleFunc("GET /api/servers/{name}/logs", s.streamServerLogs)
 
 	// Clusters
 	mux.HandleFunc("GET /api/clusters", s.listClusters)

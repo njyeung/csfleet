@@ -32,6 +32,9 @@ const (
 	resyncBase  = 20 * time.Second // jittered self-read period
 	backoffBase = 2 * time.Second
 	backoffMax  = 2 * time.Minute
+
+	lastLogLines   = 1000            // console lines kept from a container that went down
+	lastLogTimeout = 5 * time.Second // bound on reading them, so teardown can't hang on docker
 )
 
 // worker is the autonomous controller for a single server.
@@ -53,6 +56,11 @@ type worker struct {
 	lastErr    string
 	crashCount int
 	crashedAt  time.Time
+
+	// The console tail of the last container to go down (crash or stop),
+	// captured before it is removed so the UI can still show why it died.
+	lastLog          []server.LogLine
+	lastLogContainer string
 }
 
 // wake signals the worker to reconcile. Safe from any goroutine; coalesces.
@@ -267,9 +275,30 @@ func (w *worker) teardownLive(reason string) {
 	if err := w.mgr.proxy.FlushConntrack(ip); err != nil {
 		log.Printf("[fleet/%s] flush conntrack (%s): %v", w.name, reason, err)
 	}
+	inst.Halt(context.Background(), w.mgr.cli) // first, so the captured tail includes shutdown output
+	w.captureLastLog(inst, reason)
 	if err := inst.Stop(context.Background(), w.mgr.cli); err != nil {
 		log.Printf("[fleet/%s] stop (%s): %v", w.name, reason, err)
 	}
+}
+
+// captureLastLog saves the halted container's console tail before Stop removes
+// it, so the UI can still show how the last run ended (above all, a crash).
+func (w *worker) captureLastLog(inst *server.Instance, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), lastLogTimeout)
+	defer cancel()
+
+	lines := make([]server.LogLine, 0, lastLogLines)
+	if err := inst.Logs(ctx, w.mgr.cli, lastLogLines, false, func(l server.LogLine) {
+		lines = append(lines, l)
+	}); err != nil {
+		log.Printf("[fleet/%s] capture logs (%s): %v", w.name, reason, err)
+	}
+
+	w.mu.Lock()
+	w.lastLog = lines
+	w.lastLogContainer = inst.ContainerID
+	w.mu.Unlock()
 }
 
 // handleCrash cleans up after an unexpected container exit and arms a backoff retry.

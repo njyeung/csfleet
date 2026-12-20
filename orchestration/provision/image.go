@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
@@ -35,9 +34,20 @@ func ensureImage(ctx context.Context, cli *client.Client) error {
 		if msg.Error != "" {
 			return fmt.Errorf("pull: %s", msg.Error)
 		}
-		if msg.Status != "" {
-			fmt.Fprintln(os.Stdout, msg.Status)
+		if msg.Status != "" && !isPullProgress(msg.Status) {
+			logf("%s", msg.Status)
 		}
 	}
 	return nil
+}
+
+// isPullProgress reports a per-chunk pull status. Docker sends one for every
+// few hundred KB of every layer; logging them buries the milestones
+// ("Pull complete", "Digest", "Status") under thousands of lines.
+func isPullProgress(status string) bool {
+	switch status {
+	case "Downloading", "Extracting", "Waiting", "Verifying Checksum":
+		return true
+	}
+	return false
 }

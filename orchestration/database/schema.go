@@ -153,12 +153,18 @@ func pullImage(ctx context.Context, cli *client.Client, ref string) error {
 		if err := dec.Decode(&msg); err != nil {
 			break
 		}
-		if status, ok := msg["status"].(string); ok {
-			if id, ok := msg["id"].(string); ok {
-				fmt.Printf("%s: %s\n", id, status)
-			} else {
-				fmt.Println(status)
-			}
+		status, ok := msg["status"].(string)
+		if !ok {
+			continue
+		}
+		switch status {
+		case "Downloading", "Extracting", "Waiting", "Verifying Checksum":
+			continue // per-chunk progress: thousands of lines that bury the milestones
+		}
+		if id, ok := msg["id"].(string); ok {
+			log.Printf("[database] pull %s: %s", id, status)
+		} else {
+			log.Printf("[database] pull: %s", status)
 		}
 	}
 	return nil

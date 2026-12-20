@@ -106,11 +106,18 @@ func Start(ctx context.Context, cli *client.Client, root string, def Definition,
 	}, nil
 }
 
+// Halt stops the container's process but keeps the container, so its logs can
+// still be read (including the shutdown output). A no-op once it has exited.
+func (inst *Instance) Halt(ctx context.Context, cli *client.Client) {
+	timeout := 10
+	cli.ContainerStop(ctx, inst.ContainerID, container.StopOptions{Timeout: &timeout})
+}
+
+// Stop halts and removes the container and unmounts its overlay.
 func (inst *Instance) Stop(ctx context.Context, cli *client.Client) error {
 	log.Printf("[server/%s] stopping", inst.Name)
 
-	timeout := 10
-	cli.ContainerStop(ctx, inst.ContainerID, container.StopOptions{Timeout: &timeout})
+	inst.Halt(ctx, cli)
 	cli.ContainerRemove(ctx, inst.ContainerID, container.RemoveOptions{Force: true})
 
 	return inst.overlay.unmount()
@@ -148,6 +155,13 @@ func createContainer(ctx context.Context, cli *client.Client, def Definition, me
 		// docker's default seccomp profile blocks an i386 syscall that the 32 bit steamcmd needs...
 		SecurityOpt: []string{"seccomp=unconfined"},
 		Binds:       []string{merged + ":/home/steam/cs2-dedicated"},
+		// Bounded console log: a server that runs for days would otherwise grow
+		// the default json-file log without limit. The "local" driver still
+		// serves ContainerLogs, which the web UI's log stream reads.
+		LogConfig: container.LogConfig{
+			Type:   "local",
+			Config: map[string]string{"max-size": "10m", "max-file": "3"},
+		},
 	}, &network.NetworkingConfig{
 		EndpointsConfig: map[string]*network.EndpointSettings{
 			def.Network: {IPAMConfig: &network.EndpointIPAMConfig{IPv4Address: def.IP}},
